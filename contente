@@ -1,0 +1,743 @@
+DRACO Archival Agent — End-to-End Flow
+Scope and ownership boundary
+
+The deployment architecture represents only the components required to operate the DRACO Archival Agent in AWS.
+
+Inside the DRACO-owned boundary
+API Gateway
+Lambda
+Step Functions
+DynamoDB
+Internal Application Load Balancer
+ECS Fargate — Strands Agent
+ECS Fargate — FastMCP Tool Service
+Secrets Manager
+KMS
+CloudWatch
+CloudTrail
+SQS dead-letter queue
+SNS
+Amazon ECR
+VPC, private subnets, security groups, and AWS networking controls
+Outside the DRACO-owned boundary
+Authorized task initiator
+Human approval endpoint
+Solix 3.1
+
+The architecture does not include Appian, Jira, Firefly, or AI Hub implementation details. Appian-to-Agent integration is future scope, so the initiating component is intentionally shown as a generic Authorized Task Initiator.
+
+Complete logical flow
+Authorized Task Initiator
+        │
+        │ 1. Submit archival task
+        ▼
+API Gateway
+        │
+        ▼
+Lambda
+        │
+        ▼
+Step Functions ────────────────► DynamoDB
+        │                       Run state
+        │
+        │ 2. Initial execution
+        ▼
+Internal ALB
+        │
+        ├───────────────┬────────────────┐
+        ▼               ▼                │
+Strands Agent 1A   Strands Agent 1B      │
+        │               │                │
+        ▼               ▼                │
+FastMCP 1A         FastMCP 1B            │
+        │               │                │
+        └───────┬───────┘                │
+                │                        │
+                │ 3. Human approval      │
+                │◄───────────────────────┘
+                │
+                │ 4. Final archival action
+                ▼
+         Shared Network Egress
+                │
+                ▼
+             Solix 3.1
+                │
+                ▼
+      Completion/status returned
+                │
+                ▼
+       Step Functions/DynamoDB
+
+Failures → Retry → SQS DLQ → SNS/CloudWatch
+
+Flow 1 — Request-Based Task Initiation
+1.1 Task submission
+
+An authorized upstream system or authorized operator initiates an archival task.
+
+The request enters the DRACO architecture through:
+
+Authorized Task Initiator
+        ↓
+API Gateway
+
+
+The initiating component remains generic because direct integration from Appian to the DRACO Agent is not part of the current release.
+
+The request should contain or reference the minimum information required to identify the archival task, such as:
+
+Request or correlation ID
+Target application or data set
+Archival scope
+Requested archival action
+Source and destination information where applicable
+Retention or archival parameters
+Requesting identity
+Approval requirement
+Jira or external tracking reference, if supplied
+Idempotency key to prevent duplicate processing
+1.2 Ingress security
+
+The API request should use:
+
+HTTPS/TLS, normally TCP 443
+An approved authentication mechanism
+Request authorization
+Payload validation
+Input-size and schema validation
+Request throttling, where applicable
+Correlation ID propagation
+
+API Gateway is the controlled entry point. The ECS containers are not exposed directly to the initiating system.
+
+1.3 Lambda validation
+
+API Gateway invokes Lambda.
+
+Lambda performs lightweight processing such as:
+
+Authenticating or validating caller context
+Validating required request fields
+Normalizing the request payload
+Rejecting malformed or unauthorized requests
+Adding a correlation ID
+Checking the idempotency key
+Starting the Step Functions execution
+
+Lambda should not perform the long-running archival operation itself.
+
+1.4 Workflow creation
+
+Lambda starts the Step Functions state machine.
+
+Step Functions creates the workflow context and records the initial state in DynamoDB.
+
+A typical initial status sequence could be:
+
+RECEIVED
+→ VALIDATING
+→ INITIAL_EXECUTION
+→ AWAITING_APPROVAL
+→ APPROVED
+→ FINAL_EXECUTION
+→ COMPLETED
+
+
+Alternative terminal statuses include:
+
+REJECTED
+FAILED
+CANCELLED
+MANUAL_INTERVENTION_REQUIRED
+
+
+The exact status names can differ, but the workflow must clearly distinguish request receipt, pre-approval work, approval, final execution, and completion.
+
+Flow 2 — Initial Archival Execution
+2.1 Dispatch to the agent
+
+Step Functions initiates the first agent-processing stage.
+
+The request follows this path:
+
+Step Functions
+      ↓
+Internal ALB
+      ↓
+Healthy Strands Agent task
+
+
+The Internal ALB distributes the request to a healthy ECS Fargate task in either Availability Zone.
+
+The Internal ALB should only target the Strands Agent service. The FastMCP service should not be directly exposed through the Internal ALB unless that is an explicit technical requirement.
+
+2.2 Multi-AZ agent processing
+
+Strands Agent tasks run in private subnets across two Availability Zones:
+
+Availability Zone 1A
+└── ECS Fargate — Strands Agent
+
+Availability Zone 1B
+└── ECS Fargate — Strands Agent
+
+
+ECS Service Auto Scaling manages task capacity and replaces unhealthy tasks. This is ECS Service Auto Scaling, not an EC2 Auto Scaling Group.
+
+The Strands Agent performs the reasoning and orchestration required to determine:
+
+Which archival action is required
+Whether mandatory parameters are available
+Whether the request is safe and valid
+Which approved MCP tool should be used
+Whether the request is ready for approval
+Whether processing should stop because a prerequisite is missing
+2.3 MCP tool invocation
+
+The Strands Agent invokes only approved functions through the FastMCP Tool Service.
+
+Strands Agent
+      ↓
+FastMCP Tool Service
+
+
+The separation between the Agent Security Group and Tool Security Group ensures that:
+
+The agent can invoke approved MCP endpoints.
+The FastMCP service is not directly accessible from arbitrary sources.
+Solix credentials are not exposed to the initiating system.
+Tool execution can be validated and logged separately.
+2.4 Initial/pre-archive activity
+
+Before human approval, FastMCP should perform only the actions approved for the initial phase.
+
+These may include:
+
+Validating connectivity to Solix
+Confirming the target exists
+Checking archival prerequisites
+Retrieving non-destructive status information
+Preparing an archival execution plan
+Estimating or identifying the scope
+Validating permissions
+Returning a proposed action for review
+
+This stage should not perform an irreversible final archival action unless the agreed process explicitly permits it.
+
+2.5 State update
+
+The outcome of initial execution returns to Step Functions.
+
+Step Functions updates DynamoDB with:
+
+Initial validation outcome
+Proposed archival action
+Execution metadata
+Correlation ID
+Timestamp
+Approval status
+Any validation warnings
+Failure or retry state
+
+The workflow then moves to the human-approval checkpoint.
+
+Flow 3 — Human Approval
+3.1 Workflow pause
+
+Step Functions pauses at the approval stage.
+
+Step Functions
+      ↓
+Human Approval Endpoint
+
+
+The Human Approval Endpoint is outside the DRACO architecture boundary. The diagram does not attempt to represent its internal implementation.
+
+If Appian ultimately supplies the approval function, Appian should still be treated as an external platform in the deployment architecture.
+
+3.2 Approval request content
+
+The approval request should contain enough information for an authorized approver to make a decision:
+
+Request ID
+Application or data scope
+Proposed archival action
+Initial validation result
+Identified risks or warnings
+Requested execution date
+Tracking reference
+Approval expiry time, if applicable
+
+Sensitive credentials or secrets must not be included in the approval payload.
+
+3.3 Approval decision
+
+The approval endpoint returns one of the supported outcomes:
+
+APPROVED
+REJECTED
+MORE_INFORMATION_REQUIRED
+EXPIRED
+CANCELLED
+
+
+The response must be correlated to the correct workflow execution.
+
+An approval token or callback should be:
+
+Unique
+Time-limited
+Valid only for one workflow
+Protected from replay
+Logged without exposing sensitive values
+3.4 Decision handling
+When approved
+
+Step Functions:
+
+Records the approval.
+Updates DynamoDB.
+Resumes the workflow.
+Starts final archival execution.
+When rejected
+
+Step Functions:
+
+Records the rejection.
+Stops the workflow.
+Marks the request as rejected.
+Sends the appropriate status or notification.
+When approval expires
+
+The workflow should:
+
+Mark the approval as expired.
+Stop automatic progression.
+Notify the required operational or business owner.
+Require resubmission or authorized manual intervention.
+
+No final archival action should occur without a valid approval where approval is mandatory.
+
+Flow 4 — Final Archival Execution and Completion
+4.1 Final execution request
+
+After approval, Step Functions invokes the agent-processing path again:
+
+Step Functions
+      ↓
+Internal ALB
+      ↓
+Strands Agent
+      ↓
+FastMCP Tool Service
+
+
+The final request should include the approved execution context and reference the original request and approval.
+
+4.2 Credential retrieval
+
+The FastMCP service or appropriate task retrieves the Solix integration credential from AWS Secrets Manager using its IAM task role.
+
+ECS task role
+      ↓
+AWS Secrets Manager
+      ↓
+Solix credential
+
+
+The application must not store credentials in:
+
+Source code
+Container images
+Environment files committed to source control
+DynamoDB workflow records
+Application logs
+Approval payloads
+
+Secrets Manager protects the secret at rest using AWS KMS.
+
+AWS Secrets Manager
+      ↓
+AWS KMS encryption
+
+
+The Secrets Manager-to-KMS relationship is an encryption dependency—not a TLS integration flow.
+
+4.3 Solix network path
+
+The approved archival action follows the network egress path:
+
+FastMCP Tool Service
+        ↓
+Private subnet route
+        ↓
+Shared Networking / Security Egress
+        ↓
+Approved enterprise or service route
+        ↓
+Solix 3.1 endpoint
+
+
+The exact route must be confirmed with the network team. Depending on the existing environment, the path may use:
+
+Transit Gateway
+Security/egress VPC
+Direct Connect
+Enterprise proxy
+Private routing
+Another approved connectivity mechanism
+
+Do not show NAT Gateway or public internet routing unless that is the verified implementation.
+
+The expected application protocol is shown as:
+
+HTTPS/TLS — TCP 443
+
+
+This must be confirmed against the actual Solix endpoint.
+
+4.4 Solix action
+
+FastMCP invokes the approved Solix operation.
+
+From the DRACO architecture’s perspective, Solix is a black-box external platform. The architecture covers:
+
+Request sent to Solix
+Authentication to Solix
+Network security
+Request/response handling
+Result processing
+
+The architecture does not cover:
+
+Solix internal archival engine
+Solix repository design
+Solix database
+Solix backup
+Solix internal high availability
+Solix internal security controls
+4.5 Idempotency and duplicate prevention
+
+Before submitting the final action, the workflow must determine whether the operation has already been submitted or completed.
+
+This is important because a timeout may occur after Solix accepts a request but before DRACO receives the response.
+
+DynamoDB can store:
+
+Request ID
+Idempotency key
+Solix operation ID
+Submission status
+Last known result
+Retry count
+Completion timestamp
+
+The workflow should not blindly resubmit an archival action after an uncertain response. The preferred sequence is:
+
+Check existing operation status
+        ↓
+If found, reconcile status
+        ↓
+If not found, submit once
+
+
+This prevents duplicate archival actions.
+
+4.6 Completion status
+
+Solix returns an operation result or operation identifier.
+
+Possible processing models include:
+
+Synchronous
+DRACO sends action
+→ Solix completes action
+→ Solix returns final result
+
+Asynchronous
+DRACO sends action
+→ Solix returns operation ID
+→ DRACO polls or receives callback
+→ Final status is retrieved
+
+
+The diagram should remain neutral unless the actual Solix interaction model has been confirmed.
+
+4.7 Workflow completion
+
+After receiving a successful result:
+
+FastMCP returns the outcome to the Strands Agent.
+The Strands Agent returns the result to Step Functions.
+Step Functions updates DynamoDB.
+The workflow is marked completed.
+Completion information is returned or published to the initiating/tracking system.
+
+The final state should include:
+
+DRACO request ID
+Solix operation ID
+Completion status
+Start and completion timestamps
+Result summary
+Correlation ID
+Any warnings
+Link or reference to the authoritative Solix execution record
+
+Solix provides the traceability for the archival action. Jira may provide request or delivery tracking through the existing Appian–Jira integration, but Jira is outside this AWS deployment architecture.
+
+Flow 5 — Exception Handling
+
+Failures may occur at any stage:
+
+Invalid request
+Authentication failure
+Authorization failure
+Missing parameters
+Approval rejection or expiry
+Agent-processing failure
+MCP tool failure
+Secrets Manager access failure
+Solix credential failure
+Solix connectivity failure
+Solix timeout
+Solix processing failure
+DynamoDB write failure
+ECS task failure
+Availability Zone disruption
+5.1 Retryable failures
+
+Retryable errors may include:
+
+Temporary network failure
+HTTP 429 throttling
+HTTP 5xx response
+Temporary Solix unavailability
+ECS task interruption
+Transient AWS service error
+
+Step Functions should apply:
+
+Controlled retry count
+Exponential backoff
+Maximum retry interval
+Execution timeout
+Idempotency check before retrying a final Solix action
+5.2 Non-retryable failures
+
+Examples include:
+
+Invalid request
+Missing mandatory field
+Unauthorized caller
+Rejected approval
+Invalid Solix target
+Permanent permission failure
+Business-rule violation
+
+These failures should not be retried automatically.
+
+5.3 Dead-letter path
+
+After retries are exhausted, the failed event or failure context is sent to Amazon SQS DLQ.
+
+Step Functions or processing component
+             ↓
+        Amazon SQS DLQ
+             ↓
+          Amazon SNS
+             ↓
+     Operations notification
+
+
+The DLQ message should contain:
+
+Request ID
+Correlation ID
+Failed stage
+Error code
+Sanitized error description
+Retry count
+Failure timestamp
+Reference to workflow execution
+Reference to Solix operation, if one exists
+
+The DLQ message must not contain credentials or sensitive secret values.
+
+5.4 Operational recovery
+
+Operations can:
+
+Inspect CloudWatch logs and workflow state.
+Identify whether Solix already accepted the action.
+Correct the underlying issue.
+Resume, redrive, or restart the workflow using an approved method.
+Reconcile DynamoDB and Solix status.
+Close the exception only after the authoritative final state is known.
+
+Manual redrive must preserve idempotency.
+
+Observability and auditability
+Amazon CloudWatch
+
+CloudWatch provides:
+
+Application logs
+ECS task logs
+Step Functions execution monitoring
+Lambda errors and duration
+API Gateway request metrics
+ALB target health
+DynamoDB errors and throttling
+SQS DLQ depth
+Solix integration latency
+Retry counts
+Alarms and operational dashboards
+
+All logs should use the same correlation/request ID.
+
+AWS CloudTrail
+
+CloudTrail records AWS control-plane activity, such as:
+
+IAM role operations
+Secrets Manager API access
+KMS API activity
+ECS management actions
+Configuration changes
+Administrative activity
+
+CloudTrail is not a replacement for business-level archival traceability.
+
+Audit responsibility
+
+The agreed position is:
+
+No separate Merck-specific audit-trail solution is required for the DRACO Agent.
+Solix provides traceability for agent-initiated archival actions.
+Jira can provide request and delivery tracking through the existing integration.
+AWS logs provide operational and security evidence.
+
+These three forms of traceability should not be described as the same thing.
+
+Security flow
+IAM
+
+Use separate least-privilege roles for:
+
+Lambda execution
+Step Functions execution
+ECS task execution
+Strands Agent task
+FastMCP task
+Operational support
+Deployment automation
+
+The FastMCP task role should have access only to the secrets and AWS resources required for tool execution.
+
+Network controls
+Application containers run in private subnets.
+The Internal ALB routes only to the Agent Security Group.
+The Agent Security Group invokes only the Tool Security Group.
+The Tool Security Group reaches only approved destinations.
+Solix egress is restricted by destination, port, protocol, and route.
+No direct internet exposure is shown for ECS tasks.
+Security-group rules should use security-group references where possible.
+Encryption
+TLS protects traffic in transit.
+KMS encrypts supported AWS resources at rest.
+Secrets Manager stores Solix credentials.
+DynamoDB state is encrypted.
+SQS and SNS encryption should be enabled where required.
+CloudWatch log groups should use the approved encryption and retention configuration.
+High availability and recovery
+High availability
+
+The architecture provides availability across two Availability Zones:
+
+Strands Agent tasks in AZ 1A and AZ 1B
+FastMCP tasks in AZ 1A and AZ 1B
+Internal ALB health checks
+ECS replacement of failed tasks
+ECS Service Auto Scaling
+Managed regional services such as Step Functions, DynamoDB, SQS, SNS, Secrets Manager, and KMS
+
+The production ECS service should have enough desired tasks to avoid a single task becoming a single point of failure.
+
+Recovery
+
+AWS Backup was removed because the Archival Agent is expected to be redeployable rather than restored from server backups.
+
+The recovery approach is:
+
+Infrastructure recreated using approved IaC
+        ↓
+Container images retrieved from Amazon ECR
+        ↓
+ECS services redeployed
+        ↓
+Configuration and secrets retrieved
+        ↓
+Workflow state reconciled
+        ↓
+Solix execution status reconciled
+
+
+Any persistent DynamoDB state must have an appropriate recovery configuration, such as point-in-time recovery, if required by the recovery objective.
+
+Important points still requiring technical confirmation
+
+Before IRA approval, confirm these items with the responsible teams:
+
+Current task initiator
+ Identify the system that invokes API Gateway in this release. Do not document Appian as the caller unless the direct integration is approved.
+
+Human approval mechanism
+ Confirm the actual callback or approval integration and authentication method.
+
+API authentication
+ Confirm whether the solution uses IAM, OAuth/JWT, a private API mechanism, mutual TLS, or another enterprise standard.
+
+Solix protocol and port
+ Confirm HTTPS/TLS 443 and the exact Solix API endpoint.
+
+Solix interaction model
+ Confirm whether execution is synchronous, asynchronous with polling, or asynchronous with callback.
+
+Network route to Solix
+ Confirm Transit Gateway, Direct Connect, proxy, PrivateLink, NAT, or another approved path.
+
+Workflow service inventory
+ Confirm that API Gateway, Lambda, Step Functions, DynamoDB, SQS, and SNS are all genuinely part of the current implementation—not only proposed components.
+
+MCP deployment model
+ Confirm whether FastMCP is a separate ECS service and whether the connection is local-AZ preferred or service-discovery based across both AZs.
+
+DynamoDB content and recovery
+ Confirm the stored attributes, retention, encryption, TTL, and point-in-time recovery requirements.
+
+Idempotency design
+ Confirm how duplicate archival operations are prevented, especially after timeouts.
+
+Retry policy
+ Confirm retryable error codes, retry count, backoff, and timeout values.
+
+Notification destination
+ Confirm what subscribes to SNS and which operational team owns the alerts.
+
+Credential mechanism
+ Confirm how FastMCP authenticates to Solix and how credentials are rotated.
+
+CloudWatch retention and alert thresholds
+ Confirm log-retention periods, alarm thresholds, and support ownership.
+
+Recovery objectives
+ Confirm the required RTO and RPO and whether single-region/multi-AZ deployment satisfies them.
+
+Secondary Region
+ Do not describe us-east-2 as an active DR region unless a secondary-region deployment has been approved.
+
+Final one-sentence summary
+
+An authorized source submits an archival task through the controlled AWS entry point; Lambda and Step Functions validate and orchestrate the request, the multi-AZ Strands Agent uses approved FastMCP tools to prepare the action, the workflow pauses for human approval, and after approval the tool service invokes Solix through the approved encrypted network path, records completion state, and routes exhausted failures through SQS, SNS, and CloudWatch for operational handling.
